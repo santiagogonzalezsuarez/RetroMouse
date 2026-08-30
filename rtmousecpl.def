@@ -1,0 +1,4 @@
+LIBRARY RTMOUSE
+DESCRIPTION 'RetroMouse Control Panel'
+EXPORTS
+    CPlApplet=_CPlApplet@16
