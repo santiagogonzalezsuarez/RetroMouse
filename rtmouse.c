@@ -1,4 +1,23 @@
 #include <ntddk.h>
+#include "version.h"
+
+/*
+ * NT 3.x DDK compatibility.
+ *
+ * IoSkipCurrentIrpStackLocation was added as a public DDK macro later.
+ * The underlying IRP layout already exists in NT 3.x, so reproduce the
+ * operation locally instead of emitting a reference to a nonexistent
+ * kernel export.
+ */
+static VOID
+RtMouseSkipCurrentIrpStackLocation(
+    IN PIRP Irp
+    )
+{
+    Irp->CurrentLocation++;
+    Irp->Tail.Overlay.CurrentStackLocation++;
+}
+
 
 /*
  * Mouse class/port interface definitions required by RetroMouse.
@@ -96,15 +115,6 @@ typedef VOID (*PRTMOUSE_CLASS_SERVICE)(
 #define RTMOUSE_WHEEL_MAGIC           0x40010000UL
 
 /*
- * Autonomous polling interval.
- *
- * 10 ms = 100 Hz, matching the sample rate we report to NT.
- * KeSetTimer() uses 100 ns units for relative due times.
- */
-#define RTMOUSE_POLL_INTERVAL_100NS    100000L
-
-
-/*
  * Persistent user configuration.
  *
  * The service path passed to DriverEntry is:
@@ -154,8 +164,8 @@ typedef VOID (*PRTMOUSE_CLASS_SERVICE)(
 /*
  * User-mode diagnostic IOCTLs.
  *
- * RetroMouse now starts VMMouse and pumps it autonomously in kernel
- * mode.  User mode is no longer responsible for START/PUMP/STOP.
+ * RetroMouse starts VMMouse and pumps it from the PS/2 wake-driven DPC
+ * in kernel mode.  User mode is not responsible for START/PUMP/STOP.
  */
 #define IOCTL_RTMOUSE_GET_STATUS      0x00222004UL
 #define IOCTL_RTMOUSE_TEST_MOVE       0x00222008UL
@@ -163,6 +173,7 @@ typedef VOID (*PRTMOUSE_CLASS_SERVICE)(
 #define IOCTL_RTMOUSE_SET_RELATIVE    0x00222010UL
 #define IOCTL_RTMOUSE_USER_ENABLE     0x00222014UL
 #define IOCTL_RTMOUSE_USER_DISABLE    0x00222018UL
+#define IOCTL_RTMOUSE_GET_VERSION      0x0022201CUL
 
 
 typedef struct _RTMOUSE_RAW_PACKET {
@@ -173,15 +184,27 @@ typedef struct _RTMOUSE_RAW_PACKET {
 } RTMOUSE_RAW_PACKET, *PRTMOUSE_RAW_PACKET;
 
 
+typedef struct _RTMOUSE_VERSION_INFO {
+    ULONG Size;
+    ULONG Major;
+    ULONG Minor;
+    ULONG Patch;
+    ULONG Build;
+} RTMOUSE_VERSION_INFO, *PRTMOUSE_VERSION_INFO;
+
+
 typedef struct _RTMOUSE_STATUS {
+    /*
+     * Compatibility prefix.
+     *
+     * These first 18 ULONG/LONG fields are the RetroMouse 0.1 ABI used
+     * by the existing Control Panel applet.  Never reorder or remove them.
+     */
     ULONG VmmouseDetected;
     ULONG MouclassConnected;
     ULONG PointerPortNumber;
     ULONG AbsoluteEnabled;
 
-    /*
-     * Runtime button diagnostics.
-     */
     ULONG LastVmmouseButtons;
     ULONG LastNtButtons;
     ULONG PreviousVmmouseButtons;
@@ -190,6 +213,10 @@ typedef struct _RTMOUSE_STATUS {
     ULONG LastExtraInformation;
     ULONG WheelEventCount;
 
+    /*
+     * Legacy 0.1 polling fields.  RetroMouse 0.2 is event-driven, so the
+     * driver reports these as zero/false but keeps them for ABI stability.
+     */
     ULONG PollingActive;
     ULONG PollCount;
     ULONG PollErrorCount;
@@ -200,6 +227,16 @@ typedef struct _RTMOUSE_STATUS {
 
     ULONG RelativeMode;
     ULONG UserEnabled;
+
+    /*
+     * RetroMouse 0.2 event-driven diagnostics.
+     */
+    ULONG Ps2FilterAttached;
+    ULONG Ps2WakePacketCount;
+    ULONG EventDpcQueueCount;
+    ULONG EventDpcRunCount;
+    ULONG EventPumpPacketCount;
+    ULONG EventPumpErrorCount;
 } RTMOUSE_STATUS, *PRTMOUSE_STATUS;
 
 
@@ -210,8 +247,8 @@ typedef struct _RTMOUSE_DEVICE_EXTENSION {
     BOOLEAN MouclassConnected;
 
     /*
-     * VMMouse can run in absolute or relative mode while the same
-     * autonomous poller remains active.
+     * VMMouse can run in absolute or relative mode.  Queue processing is
+     * driven entirely by QEMU's PS/2 wake notification.
      */
     BOOLEAN VmmouseEnabled;
     BOOLEAN RelativeMode;
@@ -236,12 +273,6 @@ typedef struct _RTMOUSE_DEVICE_EXTENSION {
     ULONG LastExtraInformation;
     ULONG WheelEventCount;
 
-    BOOLEAN PollingActive;
-    KTIMER PollTimer;
-    KDPC PollDpc;
-    ULONG PollCount;
-    ULONG PollErrorCount;
-
     /*
      * Mirror the NT 3.x i8042 driver's MouseEnableCount semantics:
      * input is consumed only while this count is non-zero.
@@ -254,10 +285,36 @@ typedef struct _RTMOUSE_DEVICE_EXTENSION {
     KDPC TestDpc;
     RTMOUSE_INPUT_DATA TestPacket;
 
+    /*
+     * PointerPort0 provides the IRQ-driven wake signal used by QEMU
+     * VMMouse.  The synthetic +1/0 movement is neutralized before the
+     * original PS/2 buffer is forwarded to Mouclass.
+     */
+    BOOLEAN Ps2FilterAttached;
+
+    /*
+     * VMMouse queue pump driven exclusively by QEMU's fake PS/2 wake
+     * packet.  RetroMouse 0.2 has no periodic polling timer.
+     */
+    KDPC VmmouseEventDpc;
+    ULONG Ps2WakePacketCount;
+    ULONG EventDpcQueueCount;
+    ULONG EventDpcRunCount;
+    ULONG EventPumpPacketCount;
+    ULONG EventPumpErrorCount;
+
 } RTMOUSE_DEVICE_EXTENSION, *PRTMOUSE_DEVICE_EXTENSION;
 
 
+typedef struct _RTMOUSE_PS2_FILTER_EXTENSION {
+    PDEVICE_OBJECT LowerDeviceObject;
+    CONNECT_DATA UpperConnectData;
+    PRTMOUSE_DEVICE_EXTENSION MainExtension;
+} RTMOUSE_PS2_FILTER_EXTENSION, *PRTMOUSE_PS2_FILTER_EXTENSION;
+
+
 static PDEVICE_OBJECT RtMouseDeviceObject = NULL;
+static PDEVICE_OBJECT RtMousePs2FilterDeviceObject = NULL;
 static BOOLEAN RtMouseVmmouseDetected = FALSE;
 
 
@@ -497,9 +554,9 @@ RtMouseStartAbsoluteMode(
 /*
  * Change the active VMMouse handler between absolute and relative mode.
  *
- * This routine is called only by the polling DPC while VMMouse is active,
- * so it cannot race the normal queue pump.  Drop any packets that were
- * queued in the old coordinate mode before changing handlers.
+ * This routine is called by the VMMouse event DPC while VMMouse is active.
+ * Drop any packets that were queued in the old coordinate mode before
+ * changing handlers.
  */
 static VOID
 RtMouseApplyRequestedMode(
@@ -569,7 +626,7 @@ RtMouseStopAbsoluteMode(
  *
  * Caller must already be running at DISPATCH_LEVEL.
  */
-static VOID
+static ULONG
 RtMouseCallClassService(
     PRTMOUSE_DEVICE_EXTENSION Extension,
     PRTMOUSE_INPUT_DATA Packet
@@ -579,13 +636,13 @@ RtMouseCallClassService(
     ULONG InputDataConsumed;
 
     if (!Extension->MouclassConnected) {
-        return;
+        return 0;
     }
 
     if (Extension->ClassDeviceObject == NULL ||
         Extension->ClassService == NULL) {
 
-        return;
+        return 0;
     }
 
     InputDataConsumed = 0;
@@ -599,17 +656,19 @@ RtMouseCallClassService(
         Packet + 1,
         &InputDataConsumed
         );
+
+    return InputDataConsumed;
 }
 
 
 /*
  * Deliver one packet to Mouclass.
  *
- * The Mouclass callback is a DISPATCH_LEVEL interface.  During the
- * autonomous timer DPC we are already at DISPATCH_LEVEL; diagnostic
- * IOCTL paths arrive at PASSIVE_LEVEL.  Handle both cases here.
+ * The Mouclass callback is a DISPATCH_LEVEL interface.  Event DPC paths
+ * already run at DISPATCH_LEVEL; diagnostic IOCTL paths arrive at
+ * PASSIVE_LEVEL.  Handle both cases here.
  */
-static VOID
+static ULONG
 RtMouseDeliverPacket(
     PRTMOUSE_DEVICE_EXTENSION Extension,
     PRTMOUSE_INPUT_DATA Packet
@@ -617,9 +676,12 @@ RtMouseDeliverPacket(
 {
     KIRQL CurrentIrql;
     KIRQL OldIrql;
+    ULONG InputDataConsumed;
 
     CurrentIrql =
         KeGetCurrentIrql();
+
+    InputDataConsumed = 0;
 
     if (CurrentIrql < DISPATCH_LEVEL) {
 
@@ -628,10 +690,11 @@ RtMouseDeliverPacket(
             &OldIrql
             );
 
-        RtMouseCallClassService(
-            Extension,
-            Packet
-            );
+        InputDataConsumed =
+            RtMouseCallClassService(
+                Extension,
+                Packet
+                );
 
         KeLowerIrql(
             OldIrql
@@ -639,11 +702,14 @@ RtMouseDeliverPacket(
 
     } else {
 
-        RtMouseCallClassService(
-            Extension,
-            Packet
-            );
+        InputDataConsumed =
+            RtMouseCallClassService(
+                Extension,
+                Packet
+                );
     }
+
+    return InputDataConsumed;
 }
 
 
@@ -901,14 +967,15 @@ RtMouseDeliverRawPacket(
 
 
 /*
- * Pump every complete packet in the current queue snapshot.
+ * Pump every complete packet in the current VMMouse queue snapshot.
  *
- * We must preserve every event because a fast DOWN+UP pair can occur
- * between two 10 ms user-mode polls.
+ * Preserve every queued transition: a single QEMU wake notification can
+ * represent more than one VMMouse packet by the time this DPC runs.
  */
 static BOOLEAN
 RtMousePumpQueuedPackets(
-    PRTMOUSE_DEVICE_EXTENSION Extension
+    PRTMOUSE_DEVICE_EXTENSION Extension,
+    PULONG PacketsProcessed
     )
 {
     ULONG Status;
@@ -916,6 +983,10 @@ RtMousePumpQueuedPackets(
     ULONG PacketCount;
     ULONG Index;
     RTMOUSE_RAW_PACKET RawPacket;
+
+    if (PacketsProcessed != NULL) {
+        *PacketsProcessed = 0;
+    }
 
     Status = RtMouseBackdoor(
         0,
@@ -940,6 +1011,10 @@ RtMousePumpQueuedPackets(
     }
 
     PacketCount = Count / 4;
+
+    if (PacketsProcessed != NULL) {
+        *PacketsProcessed = PacketCount;
+    }
 
     for (Index = 0;
          Index < PacketCount;
@@ -1031,39 +1106,20 @@ RtMouseReleaseButtons(
 
 
 /*
- * Arm one one-shot poll for 10 ms from now.
+ * VMMouse event DPC.
  *
- * LARGE_INTEGER is filled explicitly rather than using a 64-bit
- * literal so this stays friendly to the old VC 2.0 / NT DDK toolchain.
+ * QEMU generates a synthetic PS/2 dx=+1,dy=0 packet after placing one
+ * or more VMMouse packets in the backdoor queue.  The PointerPort0
+ * service callback recognizes that wake packet and queues this DPC.
+ *
+ * Keeping the actual backdoor access here, rather than inside the
+ * PointerPort0 class-service callback, avoids re-entering Mouclass while
+ * it is still processing the PS/2 notification.
+ *
+ * This is the only normal VMMouse queue pump.
  */
 static VOID
-RtMouseArmPollTimer(
-    PRTMOUSE_DEVICE_EXTENSION Extension
-    )
-{
-    LARGE_INTEGER DueTime;
-
-    DueTime.HighPart = -1;
-    DueTime.LowPart =
-        (ULONG)(-RTMOUSE_POLL_INTERVAL_100NS);
-
-    KeSetTimer(
-        &Extension->PollTimer,
-        DueTime,
-        &Extension->PollDpc
-        );
-}
-
-
-/*
- * Periodic autonomous VMMouse pump.
- *
- * KeSetTimer() is one-shot, so the DPC rearms itself after each pass.
- * Re-check PollingActive before rearming so a concurrent stop cannot
- * accidentally resurrect the timer.
- */
-static VOID
-RtMousePollDpc(
+RtMouseVmmouseEventDpc(
     IN PKDPC Dpc,
     IN PVOID DeferredContext,
     IN PVOID SystemArgument1,
@@ -1071,6 +1127,7 @@ RtMousePollDpc(
     )
 {
     PRTMOUSE_DEVICE_EXTENSION Extension;
+    ULONG PacketsProcessed;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(SystemArgument1);
@@ -1079,33 +1136,32 @@ RtMousePollDpc(
     Extension =
         (PRTMOUSE_DEVICE_EXTENSION)DeferredContext;
 
-    if (!Extension->PollingActive ||
-        !Extension->VmmouseEnabled ||
-        !Extension->MouclassConnected) {
+    if (!Extension->VmmouseEnabled ||
+        !Extension->MouclassConnected ||
+        Extension->MouseEnableCount <= 0 ||
+        !Extension->UserEnabled) {
 
         return;
     }
 
-    Extension->PollCount++;
+    Extension->EventDpcRunCount++;
+    PacketsProcessed = 0;
 
     RtMouseApplyRequestedMode(
         Extension
         );
 
     if (!RtMousePumpQueuedPackets(
-            Extension
+            Extension,
+            &PacketsProcessed
             )) {
 
-        Extension->PollErrorCount++;
-    }
+        Extension->EventPumpErrorCount++;
 
-    if (Extension->PollingActive &&
-        Extension->VmmouseEnabled &&
-        Extension->MouclassConnected) {
+    } else {
 
-        RtMouseArmPollTimer(
-            Extension
-            );
+        Extension->EventPumpPacketCount +=
+            PacketsProcessed;
     }
 }
 
@@ -1113,11 +1169,11 @@ RtMousePollDpc(
 /*
  * Enter normal RetroMouse operating mode.
  *
- * This used to be driven by "rttest live".  It is now started by the
- * port-driver connection/enable path and continues entirely in kernel.
+ * RetroMouse 0.2 activates VMMouse without a timer.  Queue processing
+ * begins only when PointerPort0 observes QEMU's fake wake packet.
  */
 static BOOLEAN
-RtMouseStartPolling(
+RtMouseStartInput(
     PRTMOUSE_DEVICE_EXTENSION Extension
     )
 {
@@ -1130,9 +1186,7 @@ RtMouseStartPolling(
         return TRUE;
     }
 
-    if (Extension->PollingActive &&
-        Extension->VmmouseEnabled) {
-
+    if (Extension->VmmouseEnabled) {
         return TRUE;
     }
 
@@ -1143,37 +1197,29 @@ RtMouseStartPolling(
         return FALSE;
     }
 
-    if (!Extension->VmmouseEnabled) {
-
-        if (!RtMouseStartAbsoluteMode()) {
-            return FALSE;
-        }
-
-        Extension->PreviousButtons = 0;
-        Extension->LastVmmouseButtons = 0;
-        Extension->LastNtButtons = 0;
-        Extension->LastVmmouseWheel = 0;
-        Extension->LastExtraInformation = 0;
-        Extension->WheelEventCount = 0;
-        Extension->LastX = 32767;
-        Extension->LastY = 32767;
-
-        Extension->RelativeMode = FALSE;
-        Extension->RequestedRelativeMode = FALSE;
-        Extension->HaveAbsolutePosition = FALSE;
-        Extension->VmmouseEnabled = TRUE;
+    if (!RtMouseStartAbsoluteMode()) {
+        return FALSE;
     }
 
-    Extension->PollCount = 0;
-    Extension->PollErrorCount = 0;
-    Extension->PollingActive = TRUE;
+    Extension->PreviousButtons = 0;
+    Extension->LastVmmouseButtons = 0;
+    Extension->LastNtButtons = 0;
+    Extension->LastVmmouseWheel = 0;
+    Extension->LastExtraInformation = 0;
+    Extension->WheelEventCount = 0;
+    Extension->LastX = 32767;
+    Extension->LastY = 32767;
 
-    RtMouseArmPollTimer(
-        Extension
-        );
+    Extension->RelativeMode = FALSE;
+    Extension->RequestedRelativeMode = FALSE;
+    Extension->HaveAbsolutePosition = FALSE;
+    Extension->VmmouseEnabled = TRUE;
 
+    /*
+     * The next QEMU fake PS/2 packet will queue VmmouseEventDpc.
+     */
     DbgPrint(
-        "RetroMouse: autonomous polling started\n"
+        "RetroMouse: event-driven VMMouse input started\n"
         );
 
     return TRUE;
@@ -1181,19 +1227,18 @@ RtMouseStartPolling(
 
 
 /*
- * Stop autonomous input cleanly.
+ * Stop event-driven VMMouse input cleanly.
  */
 static VOID
-RtMouseStopPolling(
+RtMouseStopInput(
     PRTMOUSE_DEVICE_EXTENSION Extension
     )
 {
-    Extension->PollingActive = FALSE;
-
-    KeCancelTimer(
-        &Extension->PollTimer
-        );
-
+    /*
+     * A DPC already queued before this transition is harmless because it
+     * re-checks VmmouseEnabled, MouseEnableCount and UserEnabled before
+     * touching the queue.
+     */
     if (Extension->VmmouseEnabled) {
 
         RtMouseReleaseButtons(
@@ -1209,8 +1254,274 @@ RtMouseStopPolling(
     }
 
     DbgPrint(
-        "RetroMouse: autonomous polling stopped\n"
+        "RetroMouse: event-driven VMMouse input stopped\n"
         );
+}
+
+
+/*
+ * PointerPort0 class-service filter callback.
+ *
+ * QEMU's VMMouse queues a four-DWORD VMMouse packet and then injects a
+ * fake PS/2 movement so the guest gets IRQ12.  The normal i8042 mouse
+ * driver converts that interrupt into MOUSE_INPUT_DATA and eventually
+ * calls Mouclass at DISPATCH_LEVEL.
+ *
+ * RetroMouse recognizes QEMU's fake +1/0 packet while VMMouse is active,
+ * schedules the dedicated VMMouse DPC, and neutralizes that synthetic
+ * movement to 0/0 before forwarding the buffer to Mouclass.  The packet is
+ * still reported as consumed normally by the upper class callback, which
+ * preserves the NT 3.x InputDataConsumed bookkeeping.
+ */
+static VOID
+RtMousePs2ServiceCallback(
+    PDEVICE_OBJECT DeviceObject,
+    PRTMOUSE_INPUT_DATA InputDataStart,
+    PRTMOUSE_INPUT_DATA InputDataEnd,
+    PULONG InputDataConsumed
+    )
+{
+    PRTMOUSE_PS2_FILTER_EXTENSION FilterExtension;
+    PRTMOUSE_DEVICE_EXTENSION Extension;
+    PRTMOUSE_CLASS_SERVICE UpperClassService;
+    PRTMOUSE_INPUT_DATA Packet;
+    BOOLEAN VmmouseWakeSeen;
+    BOOLEAN VmmouseActive;
+
+    FilterExtension =
+        (PRTMOUSE_PS2_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+
+    Extension =
+        FilterExtension->MainExtension;
+
+    VmmouseWakeSeen = FALSE;
+    VmmouseActive = FALSE;
+
+    if (Extension != NULL) {
+
+        /*
+         * Only treat +1/0 as the QEMU wake signature while RetroMouse
+         * actually owns VMMouse input.  When integration is disabled the
+         * normal PS/2 mouse is allowed to deliver genuine +1/0 motion.
+         */
+        if (Extension->VmmouseEnabled &&
+            Extension->MouclassConnected &&
+            Extension->MouseEnableCount > 0 &&
+            Extension->UserEnabled) {
+
+            VmmouseActive = TRUE;
+        }
+
+        Packet = InputDataStart;
+
+        while (Packet < InputDataEnd) {
+
+            /*
+             * QEMU's VMMouse notification is a relative PS/2 movement of
+             * +1 on X, 0 on Y, with no button transition.  While VMMouse
+             * is active this packet is only a doorbell: schedule the queue
+             * pump and turn the movement into a no-op before Mouclass sees
+             * it.
+             *
+             * We deliberately mutate rather than remove the packet.  The
+             * upper class callback therefore keeps the exact same buffer
+             * length and InputDataConsumed semantics used by NT 3.x.
+             */
+            if (VmmouseActive &&
+                (Packet->Flags & MOUSE_MOVE_ABSOLUTE) == 0 &&
+                Packet->LastX == 1 &&
+                Packet->LastY == 0 &&
+                Packet->Buttons == 0) {
+
+                Extension->Ps2WakePacketCount++;
+                VmmouseWakeSeen = TRUE;
+
+                Packet->LastX = 0;
+                Packet->LastY = 0;
+            }
+
+            Packet++;
+        }
+
+        if (VmmouseWakeSeen) {
+
+            if (KeInsertQueueDpc(
+                    &Extension->VmmouseEventDpc,
+                    NULL,
+                    NULL
+                    )) {
+
+                Extension->EventDpcQueueCount++;
+            }
+        }
+    }
+
+    if (FilterExtension->UpperConnectData.ClassDeviceObject == NULL ||
+        FilterExtension->UpperConnectData.ClassService == NULL) {
+
+        return;
+    }
+
+    UpperClassService =
+        (PRTMOUSE_CLASS_SERVICE)
+        FilterExtension->UpperConnectData.ClassService;
+
+    UpperClassService(
+        FilterExtension->UpperConnectData.ClassDeviceObject,
+        InputDataStart,
+        InputDataEnd,
+        InputDataConsumed
+        );
+}
+
+
+/*
+ * Pass-through dispatch for the PointerPort0 filter.
+ */
+static NTSTATUS
+RtMousePs2FilterPassThrough(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp
+    )
+{
+    PRTMOUSE_PS2_FILTER_EXTENSION FilterExtension;
+
+    FilterExtension =
+        (PRTMOUSE_PS2_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+
+    RtMouseSkipCurrentIrpStackLocation(
+        Irp
+        );
+
+    return IoCallDriver(
+        FilterExtension->LowerDeviceObject,
+        Irp
+        );
+}
+
+
+/*
+ * Intercept Mouclass' CONNECT on PointerPort0 so RetroMouse can use the
+ * IRQ-driven QEMU VMMouse wake notification.
+ */
+static NTSTATUS
+RtMousePs2FilterInternalDeviceControl(
+    IN PDEVICE_OBJECT DeviceObject,
+    IN PIRP Irp
+    )
+{
+    PIO_STACK_LOCATION IrpStack;
+    PRTMOUSE_PS2_FILTER_EXTENSION FilterExtension;
+    PCONNECT_DATA ConnectData;
+
+    FilterExtension =
+        (PRTMOUSE_PS2_FILTER_EXTENSION)DeviceObject->DeviceExtension;
+
+    IrpStack =
+        IoGetCurrentIrpStackLocation(Irp);
+
+    if (IrpStack->Parameters.DeviceIoControl.IoControlCode ==
+        IOCTL_INTERNAL_MOUSE_CONNECT) {
+
+        if (IrpStack->Parameters.DeviceIoControl.InputBufferLength >=
+            sizeof(CONNECT_DATA)) {
+
+            ConnectData =
+                (PCONNECT_DATA)IrpStack->Parameters.DeviceIoControl.Type3InputBuffer;
+
+            if (ConnectData != NULL &&
+                FilterExtension->UpperConnectData.ClassService == NULL) {
+
+                FilterExtension->UpperConnectData = *ConnectData;
+
+                ConnectData->ClassDeviceObject = DeviceObject;
+                ConnectData->ClassService = RtMousePs2ServiceCallback;
+
+                DbgPrint(
+                    "RetroMouse: PointerPort0 Mouclass callback filtered for VMMouse wakeups\n"
+                    );
+            }
+        }
+    }
+
+    return RtMousePs2FilterPassThrough(
+        DeviceObject,
+        Irp
+        );
+}
+
+
+/*
+ * Attach an unnamed transparent filter above the stock PS/2 PointerPort0.
+ * RetroMouse 0.2 requires this filter for event-driven VMMouse input.
+ */
+static NTSTATUS
+RtMouseAttachPs2Filter(
+    IN PDRIVER_OBJECT DriverObject,
+    IN PRTMOUSE_DEVICE_EXTENSION MainExtension
+    )
+{
+    NTSTATUS Status;
+    UNICODE_STRING TargetName;
+    PRTMOUSE_PS2_FILTER_EXTENSION FilterExtension;
+
+    Status = IoCreateDevice(
+        DriverObject,
+        sizeof(RTMOUSE_PS2_FILTER_EXTENSION),
+        NULL,
+        FILE_DEVICE_MOUSE,
+        0,
+        FALSE,
+        &RtMousePs2FilterDeviceObject
+        );
+
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    FilterExtension =
+        (PRTMOUSE_PS2_FILTER_EXTENSION)
+        RtMousePs2FilterDeviceObject->DeviceExtension;
+
+    RtlZeroMemory(
+        FilterExtension,
+        sizeof(RTMOUSE_PS2_FILTER_EXTENSION)
+        );
+
+    FilterExtension->MainExtension = MainExtension;
+
+    RtlInitUnicodeString(
+        &TargetName,
+        L"\\Device\\PointerPort0"
+        );
+
+    Status = IoAttachDevice(
+        RtMousePs2FilterDeviceObject,
+        &TargetName,
+        &FilterExtension->LowerDeviceObject
+        );
+
+    if (!NT_SUCCESS(Status)) {
+
+        IoDeleteDevice(
+            RtMousePs2FilterDeviceObject
+            );
+
+        RtMousePs2FilterDeviceObject = NULL;
+        return Status;
+    }
+
+    RtMousePs2FilterDeviceObject->Flags |=
+        FilterExtension->LowerDeviceObject->Flags &
+        (DO_BUFFERED_IO | DO_DIRECT_IO);
+
+    MainExtension->Ps2FilterAttached = TRUE;
+
+    DbgPrint(
+        "RetroMouse: attached VMMouse wake filter to PointerPort0\n"
+        );
+
+    return STATUS_SUCCESS;
 }
 
 
@@ -1223,7 +1534,12 @@ RtMouseCreateClose(
     IN PIRP Irp
     )
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
+    if (DeviceObject == RtMousePs2FilterDeviceObject) {
+        return RtMousePs2FilterPassThrough(
+            DeviceObject,
+            Irp
+            );
+    }
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
@@ -1248,10 +1564,20 @@ RtMouseDeviceControl(
 {
     PIO_STACK_LOCATION IrpStack;
     PRTMOUSE_DEVICE_EXTENSION Extension;
-    PRTMOUSE_STATUS Output;
+    RTMOUSE_STATUS LocalStatus;
+    RTMOUSE_VERSION_INFO LocalVersion;
     NTSTATUS Status;
     ULONG Information;
     ULONG IoControlCode;
+    ULONG OutputLength;
+    ULONG CopyLength;
+
+    if (DeviceObject == RtMousePs2FilterDeviceObject) {
+        return RtMousePs2FilterPassThrough(
+            DeviceObject,
+            Irp
+            );
+    }
 
     Extension =
         (PRTMOUSE_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
@@ -1266,75 +1592,153 @@ RtMouseDeviceControl(
     Information = 0;
 
 
-    if (IoControlCode == IOCTL_RTMOUSE_GET_STATUS) {
+    if (IoControlCode == IOCTL_RTMOUSE_GET_VERSION) {
 
-        if (IrpStack->Parameters.DeviceIoControl.OutputBufferLength <
-            sizeof(RTMOUSE_STATUS)) {
+        OutputLength =
+            IrpStack->Parameters.DeviceIoControl.OutputBufferLength;
+
+        if (OutputLength < sizeof(LocalVersion)) {
 
             Status = STATUS_BUFFER_TOO_SMALL;
 
         } else {
 
-            Output =
-                (PRTMOUSE_STATUS)Irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(
+                &LocalVersion,
+                sizeof(LocalVersion)
+                );
 
-            Output->VmmouseDetected =
+            LocalVersion.Size = sizeof(LocalVersion);
+            LocalVersion.Major = RTMOUSE_VERSION_MAJOR;
+            LocalVersion.Minor = RTMOUSE_VERSION_MINOR;
+            LocalVersion.Patch = RTMOUSE_VERSION_PATCH;
+            LocalVersion.Build = RTMOUSE_VERSION_BUILD;
+
+            RtlCopyMemory(
+                Irp->AssociatedIrp.SystemBuffer,
+                &LocalVersion,
+                sizeof(LocalVersion)
+                );
+
+            Status = STATUS_SUCCESS;
+            Information = sizeof(LocalVersion);
+        }
+    }
+
+
+    else if (IoControlCode == IOCTL_RTMOUSE_GET_STATUS) {
+
+        /*
+         * ABI compatibility rule:
+         *
+         * RetroMouse 0.1 exposed the first 18 ULONG/LONG fields of
+         * RTMOUSE_STATUS (72 bytes).  RetroMouse 0.2 appends event-driven
+         * diagnostics after UserEnabled.
+         *
+         * Never require callers to know the newest structure size.
+         * Old clients such as the existing CPL may pass only the v0.1
+         * buffer.  Newer clients such as rttest can pass the full buffer.
+         */
+        OutputLength =
+            IrpStack->Parameters.DeviceIoControl.OutputBufferLength;
+
+        if (OutputLength < (18 * sizeof(ULONG))) {
+
+            Status = STATUS_BUFFER_TOO_SMALL;
+
+        } else {
+
+            RtlZeroMemory(
+                &LocalStatus,
+                sizeof(LocalStatus)
+                );
+
+            LocalStatus.VmmouseDetected =
                 RtMouseVmmouseDetected ? 1 : 0;
 
-            Output->MouclassConnected =
+            LocalStatus.MouclassConnected =
                 Extension->MouclassConnected ? 1 : 0;
 
-            Output->PointerPortNumber = RTMOUSE_UNIT_ID;
+            LocalStatus.PointerPortNumber = RTMOUSE_UNIT_ID;
 
-            Output->AbsoluteEnabled =
+            LocalStatus.AbsoluteEnabled =
                 (Extension->VmmouseEnabled &&
                  !Extension->RelativeMode) ? 1 : 0;
 
-            Output->LastVmmouseButtons =
+            LocalStatus.LastVmmouseButtons =
                 Extension->LastVmmouseButtons;
 
-            Output->LastNtButtons =
+            LocalStatus.LastNtButtons =
                 Extension->LastNtButtons;
 
-            Output->PreviousVmmouseButtons =
+            LocalStatus.PreviousVmmouseButtons =
                 Extension->PreviousButtons;
 
-            Output->LastVmmouseWheel =
+            LocalStatus.LastVmmouseWheel =
                 Extension->LastVmmouseWheel;
 
-            Output->LastExtraInformation =
+            LocalStatus.LastExtraInformation =
                 Extension->LastExtraInformation;
 
-            Output->WheelEventCount =
+            LocalStatus.WheelEventCount =
                 Extension->WheelEventCount;
 
-            Output->PollingActive =
-                Extension->PollingActive ? 1 : 0;
+            /*
+             * RetroMouse 0.2 is event-driven.  These legacy 0.1 fields
+             * remain in the ABI so the existing CPL keeps working.
+             */
+            LocalStatus.PollingActive = 0;
+            LocalStatus.PollCount = 0;
+            LocalStatus.PollErrorCount = 0;
 
-            Output->PollCount =
-                Extension->PollCount;
-
-            Output->PollErrorCount =
-                Extension->PollErrorCount;
-
-            Output->MouseEnableCount =
+            LocalStatus.MouseEnableCount =
                 Extension->MouseEnableCount;
 
-            Output->EnableIoctlCount =
+            LocalStatus.EnableIoctlCount =
                 Extension->EnableIoctlCount;
 
-            Output->DisableIoctlCount =
+            LocalStatus.DisableIoctlCount =
                 Extension->DisableIoctlCount;
 
-            Output->RelativeMode =
+            LocalStatus.RelativeMode =
                 (Extension->VmmouseEnabled &&
                  Extension->RelativeMode) ? 1 : 0;
 
-            Output->UserEnabled =
+            LocalStatus.UserEnabled =
                 Extension->UserEnabled ? 1 : 0;
 
+            LocalStatus.Ps2FilterAttached =
+                Extension->Ps2FilterAttached ? 1 : 0;
+
+            LocalStatus.Ps2WakePacketCount =
+                Extension->Ps2WakePacketCount;
+
+            LocalStatus.EventDpcQueueCount =
+                Extension->EventDpcQueueCount;
+
+            LocalStatus.EventDpcRunCount =
+                Extension->EventDpcRunCount;
+
+            LocalStatus.EventPumpPacketCount =
+                Extension->EventPumpPacketCount;
+
+            LocalStatus.EventPumpErrorCount =
+                Extension->EventPumpErrorCount;
+
+            CopyLength = OutputLength;
+
+            if (CopyLength > sizeof(LocalStatus)) {
+                CopyLength = sizeof(LocalStatus);
+            }
+
+            RtlCopyMemory(
+                Irp->AssociatedIrp.SystemBuffer,
+                &LocalStatus,
+                CopyLength
+                );
+
             Status = STATUS_SUCCESS;
-            Information = sizeof(RTMOUSE_STATUS);
+            Information = CopyLength;
         }
     }
 
@@ -1373,16 +1777,15 @@ RtMouseDeviceControl(
 
     else if (IoControlCode == IOCTL_RTMOUSE_SET_ABSOLUTE) {
 
-        if (!Extension->PollingActive ||
-            !Extension->VmmouseEnabled) {
+        if (!Extension->VmmouseEnabled) {
 
             Status = STATUS_UNSUCCESSFUL;
 
         } else {
 
             /*
-             * The polling DPC performs the actual VMMouse command,
-             * avoiding a race with an in-progress queue read.
+             * The event DPC performs the actual VMMouse command on the
+             * next VMMouse wakeup, avoiding a race with a queue read.
              */
             Extension->RequestedRelativeMode = FALSE;
             Status = STATUS_SUCCESS;
@@ -1392,8 +1795,7 @@ RtMouseDeviceControl(
 
     else if (IoControlCode == IOCTL_RTMOUSE_SET_RELATIVE) {
 
-        if (!Extension->PollingActive ||
-            !Extension->VmmouseEnabled) {
+        if (!Extension->VmmouseEnabled) {
 
             Status = STATUS_UNSUCCESSFUL;
 
@@ -1414,7 +1816,7 @@ RtMouseDeviceControl(
          */
         Extension->UserEnabled = FALSE;
 
-        RtMouseStopPolling(
+        RtMouseStopInput(
             Extension
             );
 
@@ -1433,7 +1835,7 @@ RtMouseDeviceControl(
         if (Extension->MouclassConnected &&
             Extension->MouseEnableCount > 0) {
 
-            if (!RtMouseStartPolling(
+            if (!RtMouseStartInput(
                     Extension
                     )) {
 
@@ -1479,6 +1881,13 @@ RtMouseInternalDeviceControl(
     PRTMOUSE_ATTRIBUTES Attributes;
     NTSTATUS Status;
     ULONG Information;
+
+    if (DeviceObject == RtMousePs2FilterDeviceObject) {
+        return RtMousePs2FilterInternalDeviceControl(
+            DeviceObject,
+            Irp
+            );
+    }
 
     Extension =
         (PRTMOUSE_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
@@ -1535,7 +1944,7 @@ RtMouseInternalDeviceControl(
 
         case IOCTL_INTERNAL_MOUSE_DISCONNECT:
 
-            RtMouseStopPolling(
+            RtMouseStopInput(
                 Extension
                 );
 
@@ -1604,9 +2013,9 @@ RtMouseInternalDeviceControl(
          *
          * DISABLE decrements it and is an error when already zero.
          *
-         * Unlike the physical i8042 ISR, our "interrupt source" is the
-         * VMMouse timer, so transition 0 -> 1 starts polling and 1 -> 0
-         * stops it.
+         * Transition 0 -> 1 enables the VMMouse handler.  From that point
+         * input is driven exclusively by PointerPort0/QEMU wakeups;
+         * transition 1 -> 0 disables the VMMouse handler again.
          */
         case IOCTL_INTERNAL_MOUSE_ENABLE:
         {
@@ -1635,7 +2044,7 @@ RtMouseInternalDeviceControl(
 
             if (StartNeeded) {
 
-                if (!RtMouseStartPolling(
+                if (!RtMouseStartInput(
                         Extension
                         )) {
 
@@ -1705,7 +2114,7 @@ RtMouseInternalDeviceControl(
 
             if (StopNeeded) {
 
-                RtMouseStopPolling(
+                RtMouseStopInput(
                     Extension
                     );
             }
@@ -2012,13 +2421,9 @@ DriverEntry(
         &Extension->EnableSpinLock
         );
 
-    KeInitializeTimer(
-        &Extension->PollTimer
-        );
-
     KeInitializeDpc(
-        &Extension->PollDpc,
-        RtMousePollDpc,
+        &Extension->VmmouseEventDpc,
+        RtMouseVmmouseEventDpc,
         Extension
         );
 
@@ -2029,6 +2434,24 @@ DriverEntry(
         );
 
     RtMouseDeviceObject->Flags |= DO_BUFFERED_IO;
+
+
+    /*
+     * Install dispatch entry points before attaching the PointerPort0
+     * filter, because an attached legacy stack may receive requests as
+     * soon as it becomes visible.
+     */
+    DriverObject->MajorFunction[IRP_MJ_CREATE] =
+        RtMouseCreateClose;
+
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] =
+        RtMouseCreateClose;
+
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
+        RtMouseDeviceControl;
+
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] =
+        RtMouseInternalDeviceControl;
 
 
     RtlInitUnicodeString(
@@ -2108,17 +2531,24 @@ DriverEntry(
     }
 
 
-    DriverObject->MajorFunction[IRP_MJ_CREATE] =
-        RtMouseCreateClose;
+    /*
+     * Attach only after PointerPort1 is fully published, so a failure in
+     * the normal initialization path cannot leave an attached filter
+     * behind.
+     */
+    Status = RtMouseAttachPs2Filter(
+        DriverObject,
+        Extension
+        );
 
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] =
-        RtMouseCreateClose;
+    if (!NT_SUCCESS(Status)) {
 
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
-        RtMouseDeviceControl;
-
-    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] =
-        RtMouseInternalDeviceControl;
+        DbgPrint(
+            "RetroMouse: PointerPort0 VMMouse wake filter unavailable "
+            "(status 0x%08lx); event-driven input is unavailable\n",
+            Status
+            );
+    }
 
 
     /*

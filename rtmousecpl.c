@@ -1,13 +1,9 @@
 /*
  * RetroMouse Control Panel applet for Windows NT 3.51.
  *
- * First test version:
- *   - reads the current RetroMouse state;
- *   - enables/disables RetroMouse at runtime;
- *   - when disabled, QEMU falls back to the normal PS/2 path.
- *
- * The user's choice is also persisted in the service Parameters key so
- * the driver restores it on the next boot.
+ * The applet reads the state and version of the currently loaded driver,
+ * enables or disables RetroMouse integration at runtime, and persists the
+ * user's preference in the service Parameters key for the next boot.
  */
 
 #define WIN32_LEAN_AND_MEAN 1
@@ -21,12 +17,22 @@
 #define IOCTL_RTMOUSE_GET_STATUS      0x00222004UL
 #define IOCTL_RTMOUSE_USER_ENABLE     0x00222014UL
 #define IOCTL_RTMOUSE_USER_DISABLE    0x00222018UL
+#define IOCTL_RTMOUSE_GET_VERSION      0x0022201CUL
 
 
 #define RTMOUSE_PARAMETERS_KEY       \
     "SYSTEM\\CurrentControlSet\\Services\\rtmouse\\Parameters"
 
 #define RTMOUSE_ENABLED_VALUE        "Enabled"
+
+
+typedef struct _RTMOUSE_VERSION_INFO {
+    DWORD Size;
+    DWORD Major;
+    DWORD Minor;
+    DWORD Patch;
+    DWORD Build;
+} RTMOUSE_VERSION_INFO;
 
 
 typedef struct _RTMOUSE_STATUS {
@@ -119,6 +125,85 @@ RtMouseGetStatus(
         sizeof(*Status),
         &BytesReturned,
         NULL
+        );
+}
+
+
+static BOOL
+RtMouseGetVersion(
+    HANDLE Device,
+    RTMOUSE_VERSION_INFO *Version
+    )
+{
+    DWORD BytesReturned;
+
+    ZeroMemory(
+        Version,
+        sizeof(*Version)
+        );
+
+    return DeviceIoControl(
+        Device,
+        IOCTL_RTMOUSE_GET_VERSION,
+        NULL,
+        0,
+        Version,
+        sizeof(*Version),
+        &BytesReturned,
+        NULL
+        ) &&
+        BytesReturned >= sizeof(*Version) &&
+        Version->Size >= sizeof(*Version);
+}
+
+
+static VOID
+RtMouseUpdateVersionText(
+    HWND Dialog,
+    HANDLE Device
+    )
+{
+    RTMOUSE_VERSION_INFO Version;
+    CHAR Text[80];
+
+    if (RtMouseGetVersion(
+            Device,
+            &Version
+            )) {
+
+        if (Version.Patch != 0 || Version.Build != 0) {
+
+            wsprintf(
+                Text,
+                "Driver v%lu.%lu.%lu.%lu",
+                Version.Major,
+                Version.Minor,
+                Version.Patch,
+                Version.Build
+                );
+
+        } else {
+
+            wsprintf(
+                Text,
+                "Driver v%lu.%lu",
+                Version.Major,
+                Version.Minor
+                );
+        }
+
+    } else {
+
+        lstrcpy(
+            Text,
+            "Driver version unavailable"
+            );
+    }
+
+    SetDlgItemText(
+        Dialog,
+        IDC_RTMOUSE_VERSION,
+        Text
         );
 }
 
@@ -277,6 +362,11 @@ RtMouseInitializeDialog(
 
         return FALSE;
     }
+
+    RtMouseUpdateVersionText(
+        Dialog,
+        Device
+        );
 
     CloseHandle(
         Device

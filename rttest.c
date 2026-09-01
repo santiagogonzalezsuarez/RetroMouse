@@ -10,9 +10,23 @@
 #define IOCTL_RTMOUSE_SET_RELATIVE  0x00222010UL
 #define IOCTL_RTMOUSE_USER_ENABLE   0x00222014UL
 #define IOCTL_RTMOUSE_USER_DISABLE  0x00222018UL
+#define IOCTL_RTMOUSE_GET_VERSION    0x0022201CUL
+
+
+typedef struct _RTMOUSE_VERSION_INFO {
+    DWORD Size;
+    DWORD Major;
+    DWORD Minor;
+    DWORD Patch;
+    DWORD Build;
+} RTMOUSE_VERSION_INFO;
 
 
 typedef struct _RTMOUSE_STATUS {
+    /*
+     * RetroMouse 0.1 compatibility prefix.  Keep this layout in sync with
+     * the driver's public status block.
+     */
     DWORD VmmouseDetected;
     DWORD MouclassConnected;
     DWORD PointerPortNumber;
@@ -36,6 +50,16 @@ typedef struct _RTMOUSE_STATUS {
 
     DWORD RelativeMode;
     DWORD UserEnabled;
+
+    /*
+     * RetroMouse 0.2 event-driven diagnostics.
+     */
+    DWORD Ps2FilterAttached;
+    DWORD Ps2WakePacketCount;
+    DWORD EventDpcQueueCount;
+    DWORD EventDpcRunCount;
+    DWORD EventPumpPacketCount;
+    DWORD EventPumpErrorCount;
 } RTMOUSE_STATUS;
 
 
@@ -69,6 +93,34 @@ RtTestOpenDevice(
 
 
 static BOOL
+RtTestReadVersion(
+    HANDLE Device,
+    RTMOUSE_VERSION_INFO *Version
+    )
+{
+    DWORD BytesReturned;
+
+    ZeroMemory(
+        Version,
+        sizeof(*Version)
+        );
+
+    return DeviceIoControl(
+        Device,
+        IOCTL_RTMOUSE_GET_VERSION,
+        NULL,
+        0,
+        Version,
+        sizeof(*Version),
+        &BytesReturned,
+        NULL
+        ) &&
+        BytesReturned >= sizeof(*Version) &&
+        Version->Size >= sizeof(*Version);
+}
+
+
+static BOOL
 RtTestReadStatus(
     HANDLE Device,
     RTMOUSE_STATUS *Status
@@ -95,6 +147,7 @@ RtTestShowStatus(
     )
 {
     RTMOUSE_STATUS Status;
+    RTMOUSE_VERSION_INFO Version;
 
     if (!RtTestReadStatus(
             Device,
@@ -112,6 +165,34 @@ RtTestShowStatus(
     printf("RetroMouse status\n");
     printf("-----------------\n");
 
+    if (RtTestReadVersion(
+            Device,
+            &Version
+            )) {
+
+        if (Version.Patch != 0 || Version.Build != 0) {
+            printf(
+                "Driver version     : %lu.%lu.%lu.%lu\n",
+                Version.Major,
+                Version.Minor,
+                Version.Patch,
+                Version.Build
+                );
+        } else {
+            printf(
+                "Driver version     : %lu.%lu\n",
+                Version.Major,
+                Version.Minor
+                );
+        }
+
+    } else {
+
+        printf(
+            "Driver version     : unavailable\n"
+            );
+    }
+
     printf(
         "VMMouse detected   : %s\n",
         Status.VmmouseDetected ? "YES" : "NO"
@@ -128,16 +209,6 @@ RtTestShowStatus(
         );
 
     printf(
-        "Absolute enabled   : %s\n",
-        Status.AbsoluteEnabled ? "YES" : "NO"
-        );
-
-    printf(
-        "Autonomous polling : %s\n",
-        Status.PollingActive ? "YES" : "NO"
-        );
-
-    printf(
         "RetroMouse enabled : %s\n",
         Status.UserEnabled ? "YES" : "NO"
         );
@@ -149,13 +220,40 @@ RtTestShowStatus(
         );
 
     printf(
-        "Poll count         : %lu\n",
-        Status.PollCount
+        "Event-driven input : %s\n",
+        (Status.Ps2FilterAttached &&
+         Status.UserEnabled &&
+         (Status.AbsoluteEnabled || Status.RelativeMode)) ? "YES" : "NO"
         );
 
     printf(
-        "Poll errors        : %lu\n",
-        Status.PollErrorCount
+        "PS/2 wake filter   : %s\n",
+        Status.Ps2FilterAttached ? "ATTACHED" : "NOT ATTACHED"
+        );
+
+    printf(
+        "Wake packets       : %lu\n",
+        Status.Ps2WakePacketCount
+        );
+
+    printf(
+        "Event DPC queued   : %lu\n",
+        Status.EventDpcQueueCount
+        );
+
+    printf(
+        "Event DPC runs     : %lu\n",
+        Status.EventDpcRunCount
+        );
+
+    printf(
+        "VMMouse packets    : %lu\n",
+        Status.EventPumpPacketCount
+        );
+
+    printf(
+        "Event pump errors  : %lu\n",
+        Status.EventPumpErrorCount
         );
 
     printf(

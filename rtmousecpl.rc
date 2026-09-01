@@ -12,7 +12,7 @@ BEGIN
     CONTROL "Enable integrated mouse", IDC_RTMOUSE_ENABLED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 12, 150, 12
     LTEXT "", IDC_RTMOUSE_STATUS, 12, 31, 196, 10
     LTEXT "When enabled, RetroMouse provides absolute seamless mouse input. Disable it temporarily for DOS applications that work better with the standard PS/2 mouse.", IDC_STATIC, 12, 48, 196, 32
-    LTEXT RTMOUSE_VERSION_LABEL, IDC_STATIC, 12, 88, 80, 10
+    LTEXT "Driver version unavailable", IDC_RTMOUSE_VERSION, 12, 88, 100, 10
     DEFPUSHBUTTON "OK", IDOK, 112, 86, 45, 14
     PUSHBUTTON "Cancel", IDCANCEL, 163, 86, 45, 14
 END
